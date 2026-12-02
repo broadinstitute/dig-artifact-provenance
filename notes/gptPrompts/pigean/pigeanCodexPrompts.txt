@@ -1,5 +1,16 @@
 
 
+20261117 - new portal data for chase demo 
+update the src/python/pigean/create_pigean_dapper_provenance.py python script 
+using the updated result listing data in the data/pigean/s3/dig-pigean-results.txt file as reference
+use the web repo https://github.com/broadinstitute/dig-aggregator-methods as the code reference 
+use the database data/database/20261117pigeanNewStartLoad.sqlite for db testing
+use PIPELINE_TYPE as 'pigean' for the database rows
+use the /Users/mduby/Data/Broad/ProvenanceArtifact/Pigean/PigeanYaml/20261117thirdPortalChasePigean to output the provenance yaml files
+tell me each step you are performing
+if you have a problem with any result file listing or any missing input files, let me know
+let me know if there are any issues
+
 
 
 20261109 - add arguments for the pigean provenance script 

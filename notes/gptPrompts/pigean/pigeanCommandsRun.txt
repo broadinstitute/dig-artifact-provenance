@@ -1,5 +1,7 @@
 
 
+# copy all data to s3
+aws s3 cp . s3://dig-provenance/birds-computation-portal/ --recursive 
 
 # create all the provenance
 python3 src/python/pigean/create_pigean_dapper_provenance.py \

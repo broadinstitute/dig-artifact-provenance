@@ -69,6 +69,13 @@ aws s3 ls "$BUCKET/" --recursive | awk '{print $4}' | sed "s|^|$BUCKET/|" > dig-
 
 
 
+# 20261117 - chase effort portal data 
+BUCKET="s3://dig-pigean-paper-regression-2/out/falcon/staging"
+aws s3 ls "$BUCKET/" --recursive | awk '{print $4}' | sed "s|^|$BUCKET/|" > dig-pigean-results.txt
+
+# filter out success files
+grep -v SUCCESS dig-pigean-raw-results.txt > dig-pigean-results.txt
+
 
 
 # chase effort

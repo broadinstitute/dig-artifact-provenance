@@ -11,8 +11,8 @@
 #   --batch-size N            Optional; mint N documents per batch (default 500).
 """Create DAPPER 0.2.0 Pigean provenance from local S3 listing snapshots.
 
-One YAML document is made for each supported JSON result in
-data/pigean/s3/dig-pigean-json-results.txt. No S3 calls are made. The Scala
+One YAML document is made for each supported result object in
+data/pigean/s3/dig-pigean-results.txt. No S3 calls are made. The Scala
 stages and Python resources in broadinstitute/dig-aggregator-methods establish
 the inferred lineage; listing snapshots establish only observed locations.
 
@@ -58,10 +58,8 @@ RESULT_TYPES = {
     "combined_gene_set_stats": "combinePigeanFactor.py",
 }
 EXPECTED_LISTING_PREFIXES = (
-    "s3://dig-analysis-data/out/pigean/gene_lists/",
-    "s3://dig-analysis-data/out/pigean/staging/combined/",
-    "s3://dig-analysis-data/variants_raw/",
-    "s3://dig-analysis-bin/pigean/methods/",
+    "s3://dig-pigean-paper-regression-2/out/falcon/inputs/",
+    "s3://dig-analysis-data/out/metaanalysis/bottom-line/trans-ethnic/",
 )
 
 
@@ -82,14 +80,16 @@ def normalize_listing_uri(uri: str) -> str:
 
 def read_locations(listing_dir: Path) -> dict[str, set[str]]:
     required = (
-        "dig-pigean-json-results.txt",
         "dig-pigean-results.txt",
+        "dig-anal-data-out-meta-bl-ethnic.txt",
+    )
+    optional = (
+        "dig-pigean-json-results.txt",
         "dig-anal-data-out-pigean-inputs.txt",
         "dig-anal-data-out-pigean-staging.txt",
         "dig-anal-cfde-out-pigean-staging.txt",
         "dig-anal-data-out-pigean-genelists.txt",
         "dig-anal-data-variants-raw.txt",
-        "dig-anal-data-out-meta-bl-ethnic.txt",
         "dig-anal-data-gene_assoc.txt",
         "dig-anal-bin-gwas.txt",
         "dig-anal-bin-hpo.txt",
@@ -101,9 +101,23 @@ def read_locations(listing_dir: Path) -> dict[str, set[str]]:
         raise FileNotFoundError("Missing required S3 listing snapshot(s): " + ", ".join(missing))
     locations = {
         name: {normalize_listing_uri(line.strip()) for line in (listing_dir / name).read_text(encoding="utf-8").splitlines() if line.strip()}
-        for name in required
+        for name in required + tuple(name for name in optional if (listing_dir / name).is_file())
     }
     locations["_all"] = set().union(*locations.values())
+    locations["_dirs"] = set()
+    for uri in locations["dig-pigean-results.txt"]:
+        parent = uri.rsplit("/", 1)[0] + "/"
+        while "/out/falcon/staging/" in parent:
+            locations["_dirs"].add(parent)
+            parent = parent.rstrip("/").rsplit("/", 1)[0] + "/"
+    locations["_bundles"] = {
+        uri for uri in locations["dig-pigean-results.txt"]
+        if "/staging/falcon/" in uri and "/bundle/" in uri
+        and uri.endswith(".huge_statistics.tar.gz")
+    }
+    locations["_bundle_by_run"] = {}
+    for uri in locations["_bundles"]:
+        locations["_bundle_by_run"].setdefault(uri.rsplit("/", 1)[0] + "/", []).append(uri)
     return locations
 
 
@@ -176,6 +190,141 @@ def stage_command(script: str, trait_type: str, group: str, phenotype: str, mode
     elif script not in {"gcatIntake.py", "orphanetIntake.py"} and not script.endswith(".sh"):
         raise ValueError(f"no command mapping for activity script: {script}")
     return shlex.join(command)
+
+
+def falcon_result_parts(uri: str) -> tuple[str, str, str, str, str]:
+    """Return stage, model, trait group, trait code, and path within the run."""
+    marker = "/out/falcon/staging/"
+    if not uri.startswith("s3://dig-pigean-paper-regression-2/") or marker not in uri:
+        raise ValueError("result is outside the listed Falcon staging bucket")
+    parts = uri.split(marker, 1)[1].split("/")
+    stage = parts[0]
+    if stage == "combined" and len(parts) == 2 and parts[1] in {
+        "gs_mouse_msigdb.tsv", "gss_mouse_msigdb.tsv"
+    }:
+        return stage, "mouse_msigdb", "all", "all", parts[1]
+    if stage == "non-filter-phewas":
+        raise ValueError("no matching producer for non-filter-phewas in the Falcon pipeline source")
+    if stage == "falcon" and len(parts) >= 4:
+        return stage, "none", parts[1], parts[2], "/".join(parts[3:])
+    if stage in {"pigean", "eaggl", "phewas"} and len(parts) >= 5:
+        return stage, parts[3], parts[1], parts[2], "/".join(parts[4:])
+    raise ValueError(f"unsupported Falcon result path: {uri}")
+
+
+def falcon_filename(uri: str) -> str:
+    stage, model, group, phenotype, relative_file = falcon_result_parts(uri)
+    # A few Falcon paths repeat the long phenotype in nested filenames.
+    relative_name = relative_file.replace(phenotype, "@") if phenotype != "all" else relative_file
+    relative_name = relative_name.replace("/", "~")
+    filename = f"pigean_{stage}_{model}_{group}_{phenotype}_{ANCESTRY_ID}_{relative_name}.yaml"
+    if len(filename.encode("utf-8")) > 255 or any(ch in filename for ch in ("/", "\\")):
+        raise ValueError("result path cannot be represented safely in a filename")
+    return filename
+
+
+def falcon_command(script: str, group: str, phenotype: str, model: str) -> str:
+    flags = {
+        "makeSumstats.py": [f"--phenotype={phenotype}"],
+        "falcon.py": ["--trait-type=sumstats", f"--trait-group={group}", f"--phenotype={phenotype}"],
+        "runPigean.py": [f"--trait-group={group}", f"--phenotype={phenotype}", f"--model={model}"],
+        "runEaggl.py": [f"--trait-group={group}", f"--phenotype={phenotype}", f"--model={model}"],
+        "runPhewas.py": [f"--trait-group={group}", f"--phenotype={phenotype}", f"--model={model}"],
+        "combineGS.py": [f"--model={model}"],
+        "combineGSS.py": [f"--model={model}"],
+    }
+    if script not in flags:
+        raise ValueError(f"no Falcon stage command for {script}")
+    return shlex.join(["python3", script, *flags[script]])
+
+
+def build_falcon_document(uri: str, locations: dict[str, set[str]]) -> tuple[dict, str, str]:
+    stage_name, model, group, phenotype, relative_file = falcon_result_parts(uri)
+    base = "s3://dig-pigean-paper-regression-2/out/falcon"
+    doc: dict[str, list[dict]] = {
+        "datasets": [], "files": [], "activities": [], "used_edges": [],
+        "was_generated_by_edges": [], "has_file_edges": [],
+    }
+    datasets: dict[str, str] = {}
+    activities: set[str] = set()
+
+    def dataset(path: str, name: str) -> str:
+        if path not in datasets:
+            observed = path in locations["_all"] or path in locations["_dirs"]
+            evidence = (
+                "Path present in a supplied S3 listing snapshot."
+                if observed else "Path inferred from Falcon pipeline source; no matching input listing was supplied."
+            )
+            doc["datasets"].append({"id": node_id("dataset", path), "name": name,
+                                    "resource_type": "dataset", "description": evidence,
+                                    "location": path})
+            datasets[path] = node_id("dataset", path)
+        return datasets[path]
+
+    def activity(output: str, script: str, inputs: list[str]) -> None:
+        key = script + "|" + output
+        if key in activities:
+            return
+        activities.add(key)
+        activity_id = node_id("activity", key)
+        doc["activities"].append({
+            "id": activity_id, "name": f"{Path(script).stem} for {group}/{phenotype} ({model})",
+            "activity_type": Path(script).stem,
+            "description": "Stage and command reconstructed from the DIG Aggregator Methods Falcon source; execution was not independently confirmed.",
+            "script_url": f"{METHODS}/blob/master/falcon/src/main/resources/{script}",
+            "repo_url": METHODS,
+            "command": falcon_command(script, group, phenotype, model),
+        })
+        doc["was_generated_by_edges"].append({"subject": output, "predicate": "prov:wasGeneratedBy", "object": activity_id})
+        for source in dict.fromkeys(inputs):
+            doc["used_edges"].append({"subject": activity_id, "predicate": "prov:used", "object": source})
+
+    terminal = dataset(uri, f"Falcon {stage_name} output {relative_file} for {group}/{phenotype}")
+    if stage_name == "combined":
+        source = dataset(f"{base}/staging/pigean/", "Pigean staging collection")
+        script = "combineGS.py" if relative_file.startswith("gs_") else "combineGSS.py"
+        activity(terminal, script, [source])
+    else:
+        bottom_line_path = f"s3://dig-analysis-data/out/metaanalysis/bottom-line/trans-ethnic/{phenotype}/"
+        if bottom_line_path not in locations["dig-anal-data-out-meta-bl-ethnic.txt"]:
+            raise ValueError(f"missing bottom-line input directory: {bottom_line_path}")
+        bottom_line = dataset(bottom_line_path, f"Bottom-line input for {phenotype}")
+        sumstats = dataset(f"{base}/inputs/sumstats/{group}/{phenotype}/", "Falcon sumstats input")
+        activity(sumstats, "makeSumstats.py", [bottom_line])
+        if stage_name == "falcon":
+            activity(terminal, "falcon.py", [sumstats])
+        else:
+            bundle_prefix = f"{base}/staging/falcon/{group}/{phenotype}/bundle/"
+            bundles = locations["_bundle_by_run"].get(bundle_prefix, [])
+            if len(bundles) != 1:
+                raise ValueError(f"expected one Falcon bundle input under {bundle_prefix}; found {len(bundles)}")
+            bundle = dataset(bundles[0], "Falcon bundle input")
+            activity(bundle, "falcon.py", [sumstats])
+            if stage_name == "pigean":
+                activity(terminal, "runPigean.py", [bundle])
+            else:
+                pigean_run = dataset(f"{base}/staging/pigean/{group}/{phenotype}/{model}/", "Pigean staging output")
+                activity(pigean_run, "runPigean.py", [bundle])
+                if stage_name == "eaggl":
+                    activity(terminal, "runEaggl.py", [pigean_run])
+                else:
+                    gene_clusters_path = f"{base}/staging/eaggl/{group}/{phenotype}/{model}/gene_clusters.out.gz"
+                    if gene_clusters_path not in locations["dig-pigean-results.txt"]:
+                        raise ValueError(f"missing PHEWAS input file: {gene_clusters_path}")
+                    gene_clusters = dataset(gene_clusters_path, "Eaggl gene clusters input")
+                    activity(gene_clusters, "runEaggl.py", [pigean_run])
+                    gs_path = f"{base}/staging/combined/gs_{model}.tsv"
+                    if gs_path not in locations["dig-pigean-results.txt"]:
+                        raise ValueError(f"missing PHEWAS input file: {gs_path}")
+                    combined_gs = dataset(gs_path, "Combined gene statistics input")
+                    activity(terminal, "runPhewas.py", [gene_clusters, combined_gs])
+
+    file_id = node_id("file", uri)
+    doc["files"].append({"id": file_id, "name": relative_file.rsplit("/", 1)[-1],
+                         "filename": relative_file.rsplit("/", 1)[-1], "location": uri,
+                         "description": "Result object path present in the supplied S3 listing; object contents were not inspected."})
+    doc["has_file_edges"].append({"subject": terminal, "predicate": "dapper:hasFile", "object": file_id})
+    return doc, f"{group}:{phenotype}", f"Falcon {stage_name} {relative_file} for {group}/{phenotype} ({model})"
 
 
 def build_document(uri: str, locations: dict[str, set[str]]) -> tuple[dict, str, str]:
@@ -316,12 +465,10 @@ def main() -> int:
     if args.batch_size < 1 or (args.max_results is not None and args.max_results < 1):
         raise ValueError("batch size and max results must be positive")
     locations = read_locations(args.s3_listing_dir)
-    all_result_paths = sorted(locations["dig-pigean-json-results.txt"])
-    case_collisions = case_collision_keys(all_result_paths, ANCESTRY_ID)
-    result_paths = all_result_paths
+    result_paths = sorted(locations["dig-pigean-results.txt"])
     if args.max_results is not None:
         result_paths = result_paths[:args.max_results]
-    print(f"Read {len(result_paths)} JSON result paths from local S3 listings", flush=True)
+    print(f"Read {len(result_paths)} result object paths from local S3 listings", flush=True)
     args.out_provenance_dir.mkdir(parents=True, exist_ok=True)
     skipped: list[tuple[str, str]] = []
     seen_filenames: set[str] = set()
@@ -336,12 +483,10 @@ def main() -> int:
             records: list[tuple[str, dict, str, str]] = []
             for uri in result_paths[start:start + args.batch_size]:
                 try:
-                    if uri not in locations["dig-pigean-results.txt"]:
-                        raise ValueError("result is absent from dig-pigean-results.txt")
-                    filename = provenance_filename(uri, ANCESTRY_ID, case_collisions)
+                    filename = falcon_filename(uri)
                     if filename.casefold() in seen_filenames:
                         raise ValueError(f"filename collides with another result: {filename}")
-                    document, trait, title = build_document(uri, locations)
+                    document, trait, title = build_falcon_document(uri, locations)
                     records.append((filename, document, trait, title))
                     seen_filenames.add(filename.casefold())
                 except ValueError as exc:
@@ -354,7 +499,7 @@ def main() -> int:
                 lint_documents([(name, doc) for name, doc, _, _ in batch], args.dapper_linter, True)
             for name, doc, trait, title in batch:
                 kind = name.split("_", 2)[1]
-                if kind in {"gene", "factor", "combined"} and kind not in samples:
+                if kind not in samples:
                     samples[kind] = (name, doc)
                 (args.out_provenance_dir / name).write_text(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True), encoding="utf-8")
                 counts[kind] += 1
@@ -391,9 +536,13 @@ def main() -> int:
         if any(path.startswith(prefix) for path in locations["_all"]):
             continue
         print(f"- {prefix}")
-    print(f"Skipped result paths ({len(skipped)}):")
-    for uri, reason in skipped:
+    print(f"Skipped result paths ({len(skipped)}); first 10 shown:")
+    for uri, reason in skipped[:10]:
         print(f"- {uri} — {reason}")
+    if len(skipped) > 10:
+        report = args.out_provenance_dir / "skipped_result_paths.txt"
+        report.write_text("\n".join(f"{uri} — {reason}" for uri, reason in skipped) + "\n", encoding="utf-8")
+        print(f"Full skipped path list written to {report}")
     return 0
 
 
